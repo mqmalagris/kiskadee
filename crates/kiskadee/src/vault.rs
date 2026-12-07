@@ -22,7 +22,9 @@ use kiskadee::broker::protocol::{Request, Unlock, VaultState};
 use kiskadee::broker::vault::{ADD_METHOD, Log, SETUP};
 use kiskadee::broker::{self as broker_mod};
 use kiskadee_core::ledger::{Ledger, Status};
-use kiskadee_core::vault::{self, Argon2Params, MasterKey, MethodKind, Vault, WrapKey};
+#[cfg(windows)]
+use kiskadee_core::vault::WrapKey;
+use kiskadee_core::vault::{self, Argon2Params, MasterKey, MethodKind, Vault};
 use kiskadee_platform::ipc::Endpoint;
 use kiskadee_platform::ipc::peer::Peer;
 use kiskadee_platform::keychain::SecretStore;
@@ -333,6 +335,7 @@ fn new_passphrase() -> Result<Zeroizing<String>> {
     }
 }
 
+#[cfg(windows)]
 fn confirm(question: &str) -> Result<bool> {
     print!("{question}");
     io::stdout().flush()?;
