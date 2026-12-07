@@ -14,7 +14,7 @@ struct Bucket {
     logged_ms: Option<i64>,
 }
 
-pub(super) enum Verdict {
+pub enum Verdict {
     Allowed,
     Limited {
         retry_after_s: u64,
