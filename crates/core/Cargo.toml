@@ -7,13 +7,17 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 getrandom = "0.3"
+hkdf = "0.12"
 hmac = "0.12"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml = "0.9"
+zeroize = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

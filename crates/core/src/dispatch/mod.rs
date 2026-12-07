@@ -15,7 +15,8 @@ mod rate;
 
 use std::fmt;
 
-use rate::{RateLimiter, Verdict};
+use rate::RateLimiter;
+pub use rate::Verdict;
 
 use crate::ledger::{self, Actor, Ledger, Status};
 use crate::profiles::Scope;
@@ -35,7 +36,8 @@ pub const RATE_WINDOW_MS: i64 = 60_000;
 
 /// Ledger outcome details for the dispatcher's own refusals.
 const BUDGET_EXHAUSTED: &str = "budget.exhausted";
-const RATE_LIMITED: &str = "rate.limited";
+/// The refusal code for a caller over its rate limit.
+pub const RATE_LIMITED: &str = "rate.limited";
 const TARGET_UNAVAILABLE: &str = "target.unavailable";
 const TARGET_MISSING: &str = "target.missing";
 const TARGET_ACCOUNT: &str = "target.account";
@@ -300,6 +302,19 @@ impl<E: Executor> Dispatcher<E> {
         (&mut self.tokens, &mut self.ledger)
     }
 
+    /// Closes the token store and hands back the Ledger, for a Broker that
+    /// locks again.
+    pub fn into_ledger(self) -> Ledger {
+        self.ledger
+    }
+
+    /// Counts one more call against the bucket shared by unidentified
+    /// callers, for the Broker's own requests that carry no token.
+    pub fn rate(&mut self) -> Result<Verdict> {
+        let now_ms = (self.clock)().ok_or(Error::Clock)?;
+        Ok(self.limiter.check(None, now_ms))
+    }
+
     /// Rate-limited calls left out of the Ledger since the Broker started.
     pub fn rate_limited_unlogged(&self) -> u64 {
         self.limiter.unlogged()
@@ -466,6 +481,23 @@ impl Locked {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// For the Broker's own records while locked, such as unlock attempts.
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// Hands back the Ledger, for a Broker that unlocks.
+    pub fn into_ledger(self) -> Ledger {
+        self.ledger
+    }
+
+    /// Counts one more call against the bucket shared by unidentified
+    /// callers, which unlock attempts share with locked Verb calls.
+    pub fn rate(&mut self) -> Result<Verdict> {
+        let now_ms = (self.clock)().ok_or(Error::Clock)?;
+        Ok(self.limiter.check(None, now_ms))
     }
 
     /// Rate-limited calls left out of the Ledger since the Broker started.
