@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 pub const VERSION: u64 = 1;
 
@@ -24,12 +25,50 @@ pub const REQUEST_INVALID: &str = "request.invalid";
 pub const BACKEND: &str = "backend";
 pub const INTERNAL: &str = "internal";
 
+/// Vault refusals (ADR 0004 point 4).
+pub const VAULT_BAD_KEY: &str = "vault.bad_key";
+pub const VAULT_MISSING: &str = "vault.missing";
+pub const VAULT_UNREADABLE: &str = "vault.unreadable";
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
-    // A struct variant, so `deny_unknown_fields` covers it too.
+    // Struct variants, so `deny_unknown_fields` covers them too.
     Ping {},
     Call(Call),
+    Unlock(Unlock),
+    Lock {},
+    Reset {},
+}
+
+/// Hands the Broker the Master key the user just unwrapped in a terminal.
+/// A Client whose own unwrap failed sends no key, so the failure is logged.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unlock {
+    /// `hello` or `passphrase`: recorded in the Ledger.
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Zeroizing<String>>,
+}
+
+/// Never prints the key, so no `{:?}` of a request can leak it to a log.
+impl std::fmt::Debug for Unlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unlock")
+            .field("method", &self.method)
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The answer to an `unlock`, `lock` or `reset` that went through.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct VaultState {
+    pub locked: bool,
+    /// The Broker was already in this state.
+    #[serde(default)]
+    pub already: bool,
 }
 
 /// A Verb call. The peer pid is never taken from here: the Broker reads it
@@ -214,6 +253,17 @@ mod tests {
             (PROTOCOL_VERSION, Some(1))
         );
         assert!(matches!(parse(br#"{"op":"ping"}"#), Parsed::Refuse(_)));
+    }
+
+    #[test]
+    fn a_debug_print_of_an_unlock_request_never_shows_the_key() {
+        let request = Request::Unlock(Unlock {
+            method: "passphrase".into(),
+            key: Some(Zeroizing::new("ab".repeat(32))),
+        });
+        let printed = format!("{request:?}");
+        assert!(!printed.contains(&"ab".repeat(32)), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
     }
 
     #[test]

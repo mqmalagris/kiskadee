@@ -7,11 +7,12 @@ use std::time::Duration;
 use kiskadee::broker::{self, Config, Exit, client};
 use kiskadee_platform::ipc::Endpoint;
 use kiskadee_platform::ipc::peer::Identity;
+use kiskadee_platform::keychain::SecretStore;
 use kiskadee_platform::paths;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const NO_DATA_DIR: &str = "can't find a data directory; set KISKADEE_HOME";
+pub const NO_DATA_DIR: &str = "can't find a data directory; set KISKADEE_HOME";
 
 #[derive(clap::Args)]
 pub struct BrokerArgs {
@@ -20,14 +21,18 @@ pub struct BrokerArgs {
     idle_timeout: u64,
 }
 
-/// Runs the Broker in the foreground. It starts locked: the unlock that
-/// supplies its token key comes with Phase 2.
+/// Runs the Broker in the foreground. It starts Locked, until `kiskadee
+/// unlock` hands it the vault's key.
 pub fn broker(args: BrokerArgs) -> Result<ExitCode> {
+    let data_dir = paths::data_dir().ok_or(NO_DATA_DIR)?;
+    std::fs::create_dir_all(&data_dir)?;
     let config = Config {
         endpoint: Endpoint::resolve()?,
         ledger: paths::ledger_db().ok_or(NO_DATA_DIR)?,
         tokens: paths::tokens_db().ok_or(NO_DATA_DIR)?,
-        key: None,
+        vault: paths::vault_json().ok_or(NO_DATA_DIR)?,
+        secrets: SecretStore::open(&data_dir)?,
+        unlocked: None,
         idle_timeout: Duration::from_secs(args.idle_timeout),
         expected_peer: Identity::current()?,
     };

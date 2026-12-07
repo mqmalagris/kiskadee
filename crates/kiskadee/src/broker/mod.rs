@@ -11,26 +11,29 @@
 pub mod client;
 pub mod protocol;
 mod spawn;
+pub mod vault;
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kiskadee_core::dispatch::{
     self, BackendError, Dispatcher, Executor, Invocation, Location, Locked, Output, Refusal,
-    VerbCall,
+    VerbCall, Verdict,
 };
 use kiskadee_core::ledger::{self, Ledger};
-use kiskadee_core::tokens::{self, TokenKey, TokenStore};
+use kiskadee_core::tokens::{self, TokenStore};
+use kiskadee_core::vault::{CredentialKey, MasterKey};
 use kiskadee_core::verb::Verb;
 use kiskadee_platform::ipc::frame::Conn;
 use kiskadee_platform::ipc::peer::{self, Identity, Peer};
 use kiskadee_platform::ipc::prelude::*;
 use kiskadee_platform::ipc::{Endpoint, Listener, Stream};
+use kiskadee_platform::keychain::SecretStore;
 use kiskadee_platform::lock::FileLock;
 
 pub use spawn::spawn_detached;
@@ -50,9 +53,15 @@ pub struct Config {
     pub endpoint: Endpoint,
     pub ledger: PathBuf,
     pub tokens: PathBuf,
-    /// `None` until the presence unlock exists (Phase 2): the Broker is
-    /// locked and refuses every Verb call.
-    pub key: Option<TokenKey>,
+    /// `vault.json`, read at each unlock.
+    pub vault: PathBuf,
+    /// Where Account secrets live; a reset wipes them.
+    pub secrets: SecretStore,
+    /// `None` for a Broker that starts Locked and waits for `kiskadee
+    /// unlock`, as every real one does; tests start one unlocked.
+    pub unlocked: Option<MasterKey>,
+    /// Exit after this long with no connection open, while Locked. An
+    /// Unlocked Broker stays up until `kiskadee lock`.
     pub idle_timeout: Duration,
     /// Who may connect: this user, unless a test needs a stranger.
     pub expected_peer: Identity,
@@ -132,14 +141,18 @@ impl Broker {
         bind_locked(config, lock).map(Some)
     }
 
-    /// Serves until no connection has been open for the idle timeout.
+    /// Serves until it's Locked and no connection has been open for the
+    /// idle timeout.
     pub fn run(self) -> Report {
         loop {
             match self.listener.accept() {
                 Ok(stream) => admit(&self.shared, stream),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let open = self.shared.open();
-                    if open.count == 0 && open.idle_since.elapsed() >= self.idle_timeout {
+                    if open.count == 0
+                        && self.shared.locked.load(Ordering::SeqCst)
+                        && open.idle_since.elapsed() >= self.idle_timeout
+                    {
                         break;
                     }
                     drop(open);
@@ -163,17 +176,15 @@ fn bind_locked(config: Config, lock: FileLock) -> Result<Broker, Error> {
     // Holding the lock: any socket still there is a dead Broker's.
     config.endpoint.remove_stale()?;
     let ledger = Ledger::open(&config.ledger).map_err(Error::Ledger)?;
-    let engine = match config.key {
-        Some(key) => {
-            let tokens = TokenStore::open(&config.tokens, key).map_err(Error::Tokens)?;
-            Engine::Open(Dispatcher::new(tokens, ledger, NoAccounts))
-        }
+    let engine = match &config.unlocked {
+        Some(master) => Engine::open(&config.tokens, master, ledger).map_err(Error::Tokens)?,
         None => Engine::Locked(Locked::new(ledger)),
     };
     let listener = config.endpoint.listen()?;
+    let locked = matches!(engine, Engine::Locked(_));
     let shared = Arc::new(Shared {
-        locked: matches!(engine, Engine::Locked(_)),
-        engine: Mutex::new(engine),
+        locked: AtomicBool::new(locked),
+        engine: Mutex::new(Some(engine)),
         open: Mutex::new(Open {
             count: 0,
             idle_since: Instant::now(),
@@ -181,13 +192,18 @@ fn bind_locked(config: Config, lock: FileLock) -> Result<Broker, Error> {
         expected_peer: config.expected_peer,
         refused_peers: AtomicU64::new(0),
         over_limit: AtomicU64::new(0),
+        files: Files {
+            tokens: config.tokens,
+            vault: config.vault,
+            secrets: config.secrets,
+        },
     });
     eprintln!(
         "kiskadee broker {} (pid {}) listening on {}{}",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         config.endpoint.address(),
-        if shared.locked { ", locked" } else { "" }
+        if locked { ", locked" } else { "" }
     );
     Ok(Broker {
         listener,
@@ -198,8 +214,53 @@ fn bind_locked(config: Config, lock: FileLock) -> Result<Broker, Error> {
 }
 
 enum Engine {
-    Open(Dispatcher<NoAccounts>),
+    Open {
+        dispatcher: Dispatcher<NoAccounts>,
+        /// Opens Account secrets once sync exists (Phase 3).
+        #[allow(dead_code, reason = "read by the sync engine, Phase 3")]
+        credentials: CredentialKey,
+    },
     Locked(Locked),
+}
+
+impl Engine {
+    /// An Unlocked engine: the token store opened under the key derived
+    /// from `master`.
+    fn open(tokens: &Path, master: &MasterKey, ledger: Ledger) -> Result<Engine, tokens::Error> {
+        let store = TokenStore::open(tokens, master.token_key())?;
+        Ok(Engine::unlocked(store, master, ledger))
+    }
+
+    /// An Unlocked engine over a token store already opened under
+    /// `master`'s key.
+    fn unlocked(store: TokenStore, master: &MasterKey, ledger: Ledger) -> Engine {
+        Engine::Open {
+            dispatcher: Dispatcher::new(store, ledger, NoAccounts),
+            credentials: master.credential_key(),
+        }
+    }
+
+    fn into_ledger(self) -> Ledger {
+        match self {
+            Engine::Open { dispatcher, .. } => dispatcher.into_ledger(),
+            Engine::Locked(locked) => locked.into_ledger(),
+        }
+    }
+
+    fn ledger_mut(&mut self) -> &mut Ledger {
+        match self {
+            Engine::Open { dispatcher, .. } => dispatcher.stores().1,
+            Engine::Locked(locked) => locked.ledger_mut(),
+        }
+    }
+
+    /// One more tokenless request against the unidentified callers' bucket.
+    fn rate(&mut self) -> Result<Verdict, dispatch::Error> {
+        match self {
+            Engine::Open { dispatcher, .. } => dispatcher.rate(),
+            Engine::Locked(locked) => locked.rate(),
+        }
+    }
 }
 
 struct Open {
@@ -208,18 +269,32 @@ struct Open {
     idle_since: Instant,
 }
 
+/// The files the vault requests touch.
+struct Files {
+    tokens: PathBuf,
+    vault: PathBuf,
+    secrets: SecretStore,
+}
+
 struct Shared {
-    engine: Mutex<Engine>,
-    locked: bool,
+    /// `None` only while a vault request swaps it.
+    engine: Mutex<Option<Engine>>,
+    /// Mirrors the engine, so `ping` and the idle check never wait on it.
+    locked: AtomicBool,
     open: Mutex<Open>,
     expected_peer: Identity,
     refused_peers: AtomicU64,
     over_limit: AtomicU64,
+    files: Files,
 }
 
 impl Shared {
     fn open(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn engine(&self) -> MutexGuard<'_, Option<Engine>> {
+        self.engine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -308,10 +383,13 @@ fn answer(shared: &Shared, peer: Peer, request: Request) -> Response {
             return Response::ok(protocol::Pong {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                locked: shared.locked,
+                locked: shared.locked.load(Ordering::SeqCst),
             });
         }
         Request::Call(call) => call,
+        Request::Unlock(unlock) => return vault::unlock(shared, peer, &unlock),
+        Request::Lock {} => return vault::lock(shared, peer),
+        Request::Reset {} => return vault::reset(shared, peer),
     };
     let Ok(verb) = call.verb.parse::<Verb>() else {
         return Response::denied(Problem::new(
@@ -329,10 +407,11 @@ fn answer(shared: &Shared, peer: Peer, request: Request) -> Response {
         args: call.args.clone(),
         peer_pid: peer.pid,
     };
-    let mut engine = shared.engine.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut engine = shared.engine();
     let result = match &mut *engine {
-        Engine::Open(dispatcher) => dispatcher.call(&call.token, &verb_call),
-        Engine::Locked(locked) => locked.call(&verb_call),
+        Some(Engine::Open { dispatcher, .. }) => dispatcher.call(&call.token, &verb_call),
+        Some(Engine::Locked(locked)) => locked.call(&verb_call),
+        None => return internal(),
     };
     drop(engine);
     match result {
@@ -359,6 +438,14 @@ fn answer(shared: &Shared, peer: Peer, request: Request) -> Response {
             Response::error(Problem::new(code, "the call failed inside kiskadee"))
         }
     }
+}
+
+/// A failure whose detail is already in the Broker's log.
+fn internal() -> Response {
+    Response::error(Problem::new(
+        protocol::INTERNAL,
+        "the call failed inside kiskadee",
+    ))
 }
 
 fn refusal_problem(refusal: &Refusal) -> Problem {

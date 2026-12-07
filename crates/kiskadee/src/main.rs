@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 mod ledger;
 mod run;
+mod vault;
 
 /// Terminal email for you and your AI agents.
 #[derive(Parser)]
@@ -22,6 +23,13 @@ enum Command {
     Ping,
     /// Show what agents and you did: every Verb call, in order.
     Ledger(ledger::Args),
+    /// Unlock kiskadee for this session (sets up the vault on first run).
+    Unlock(vault::UnlockArgs),
+    /// Lock kiskadee: the Broker forgets its keys until the next unlock.
+    Lock,
+    /// Manage the vault that encrypts your mail credentials.
+    #[command(subcommand)]
+    Vault(vault::VaultCommand),
 }
 
 fn main() -> ExitCode {
@@ -30,6 +38,9 @@ fn main() -> ExitCode {
         Some(Command::Broker(args)) => run::broker(args),
         Some(Command::Ping) => run::ping(),
         Some(Command::Ledger(args)) => ledger::run(args),
+        Some(Command::Unlock(args)) => vault::unlock(args),
+        Some(Command::Lock) => vault::lock(),
+        Some(Command::Vault(command)) => vault::vault(command),
         None => Ok(ExitCode::SUCCESS),
     };
     result.unwrap_or_else(|error| {
