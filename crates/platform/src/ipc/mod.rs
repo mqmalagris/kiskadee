@@ -151,20 +151,7 @@ fn unix_run_dir(home_set: bool, data: &Path, runtime: Option<std::ffi::OsString>
 /// spelling.)
 #[cfg(windows)]
 fn pipe_name(dir: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(normalized(dir).as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("kiskadee-{hex}")
-}
-
-#[cfg(windows)]
-fn normalized(dir: &Path) -> String {
-    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    absolute
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    format!("kiskadee-{}", crate::paths::home_tag(dir))
 }
 
 #[cfg(windows)]
