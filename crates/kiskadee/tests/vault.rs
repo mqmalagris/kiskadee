@@ -204,6 +204,13 @@ fn ac_10_reset_wipes_secrets_and_tokens_and_keeps_the_ledger() {
     let home = Home::new();
     let master = set_up(&home);
     let token = mint(&home, &master);
+    // macOS ties a keychain item to the binary that created it, so the
+    // Broker (another binary) can't delete one this test process made.
+    // There the test seeds the file store, which then sticks for the
+    // Broker too; elsewhere it goes through the keychain.
+    #[cfg(target_os = "macos")]
+    let store = SecretStore::files(home.path());
+    #[cfg(not(target_os = "macos"))]
     let store = SecretStore::open(home.path()).unwrap();
     let sealed = master
         .credential_key()

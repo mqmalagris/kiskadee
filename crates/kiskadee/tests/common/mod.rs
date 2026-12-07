@@ -116,10 +116,15 @@ impl Home {
         }
     }
 
+    /// Whether no Broker holds this home's lock. On Unix the lock lives in
+    /// a runtime directory that only exists once a Broker has started, so
+    /// a missing directory means no Broker.
     pub fn broker_lock_is_free(&self) -> bool {
-        FileLock::try_exclusive(&self.endpoint().broker_lock())
-            .unwrap()
-            .is_some()
+        match FileLock::try_exclusive(&self.endpoint().broker_lock()) {
+            Ok(lock) => lock.is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => panic!("broker lock: {e}"),
+        }
     }
 
     /// The Ledger's entries, or none if nothing has created `ledger.db`.
