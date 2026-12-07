@@ -88,7 +88,7 @@ impl From<FrameError> for Error {
 impl Error {
     /// No Broker listens: the endpoint doesn't exist or refuses outright.
     /// Only this starts a Broker; any other failure is reported as is.
-    fn no_broker(&self) -> bool {
+    pub fn no_broker(&self) -> bool {
         matches!(self, Error::Io(e) if matches!(
             e.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused

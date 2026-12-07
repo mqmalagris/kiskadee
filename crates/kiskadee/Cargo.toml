@@ -19,8 +19,10 @@ kiskadee-core.workspace = true
 kiskadee-mail.workspace = true
 kiskadee-platform.workspace = true
 jiff = "0.2"
+rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
+zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 rusqlite.workspace = true

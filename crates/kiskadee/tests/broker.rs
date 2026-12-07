@@ -5,149 +5,28 @@
 //! produce one Broker, and the Broker exits after the idle timeout. Design:
 //! `docs/intent/0004-ipc-transport.md`.
 
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Barrier, Mutex};
+use std::process::Stdio;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kiskadee::broker::client::{self, Client};
 use kiskadee::broker::protocol::{Call, Outcome, Pong, Request};
 use kiskadee::broker::{self, Broker, Config, Exit};
-use kiskadee_core::ledger::{Body, Entry, Ledger, Status};
+use kiskadee_core::ledger::{Body, Ledger, Status};
 use kiskadee_core::profiles::Profiles;
-use kiskadee_core::tokens::{MintRequest, TokenKey, TokenStore};
+use kiskadee_core::tokens::{MintRequest, TokenStore};
+use kiskadee_core::vault::MasterKey;
 use kiskadee_platform::ipc::Endpoint;
 use kiskadee_platform::ipc::peer::Identity;
-use kiskadee_platform::lock::FileLock;
+use kiskadee_platform::keychain::SecretStore;
+
+mod common;
+
+use common::{Home, begin_and_outcome, connect, kill, wait};
 
 const KEY: [u8; 32] = [7; 32];
-
-/// A data directory for one test, and every Broker it started, killed on
-/// drop so a failed test leaves nothing running.
-struct Home {
-    dir: tempfile::TempDir,
-    started: Mutex<Vec<u32>>,
-}
-
-impl Home {
-    fn new() -> Home {
-        Home {
-            dir: tempfile::tempdir().unwrap(),
-            started: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn endpoint(&self) -> Endpoint {
-        Endpoint::for_home(self.path())
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kiskadee"));
-        command
-            .args(args)
-            .env("KISKADEE_HOME", self.path())
-            .env_remove("KISKADEE_TOKEN");
-        command
-    }
-
-    /// Runs `kiskadee ping`, which starts a Broker if none answers. Reads
-    /// only its one line of output and waits for the process, never for
-    /// end of file, which an inherited handle could hold open.
-    fn ping(&self) -> Pong {
-        let mut child = self
-            .command(&["ping"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let status = wait(&mut child, Duration::from_secs(10)).expect("ping must finish");
-        assert!(status.success(), "ping failed: {line}");
-        let pong: Pong = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
-        self.started.lock().unwrap().push(pong.pid);
-        pong
-    }
-
-    /// `kiskadee broker --idle-timeout <secs>` in the foreground.
-    fn broker(&self, idle_secs: u64) -> Child {
-        let child = self
-            .command(&["broker", "--idle-timeout", &idle_secs.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.started.lock().unwrap().push(child.id());
-        child
-    }
-
-    fn broker_lock_is_free(&self) -> bool {
-        FileLock::try_exclusive(&self.endpoint().broker_lock())
-            .unwrap()
-            .is_some()
-    }
-
-    fn entries(&self) -> Vec<Entry> {
-        Ledger::open_read_only(&self.path().join("ledger.db"))
-            .unwrap()
-            .since(0)
-            .unwrap()
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        for pid in self.started.lock().unwrap().drain(..) {
-            kill(pid);
-        }
-    }
-}
-
-fn kill(pid: u32) {
-    let pid = pid.to_string();
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("taskkill");
-        command.args(["/F", "/PID", &pid]);
-        command
-    } else {
-        let mut command = Command::new("kill");
-        command.args(["-9", &pid]);
-        command
-    };
-    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
-}
-
-fn wait(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Some(status);
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    None
-}
-
-/// Connects to a Broker that's starting up.
-fn connect(endpoint: &Endpoint) -> Client {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Client::connect(endpoint) {
-            Ok(client) => return client,
-            Err(e) if Instant::now() > deadline => panic!("no Broker answered: {e}"),
-            Err(_) => thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
 
 fn socket_exists(endpoint: &Endpoint) -> bool {
     cfg!(unix) && Path::new(endpoint.address()).exists()
@@ -157,14 +36,16 @@ fn socket_exists(endpoint: &Endpoint) -> bool {
 /// stranger. It's listening when this returns.
 fn in_process(
     home: &Home,
-    key: Option<TokenKey>,
+    key: Option<MasterKey>,
     expected_peer: Identity,
 ) -> thread::JoinHandle<Exit> {
     let config = Config {
         endpoint: home.endpoint(),
         ledger: home.path().join("ledger.db"),
         tokens: home.path().join("tokens.db"),
-        key,
+        vault: home.path().join("vault.json"),
+        secrets: SecretStore::files(home.path()),
+        unlocked: key,
         idle_timeout: Duration::from_millis(500),
         expected_peer,
     };
@@ -173,8 +54,11 @@ fn in_process(
 }
 
 fn mint_readonly(home: &Home) -> String {
-    let mut tokens =
-        TokenStore::open(&home.path().join("tokens.db"), TokenKey::from_bytes(KEY)).unwrap();
+    let mut tokens = TokenStore::open(
+        &home.path().join("tokens.db"),
+        MasterKey::from_bytes(KEY).token_key(),
+    )
+    .unwrap();
     let mut ledger = Ledger::open(&home.path().join("ledger.db")).unwrap();
     tokens
         .mint(
@@ -187,28 +71,6 @@ fn mint_readonly(home: &Home) -> String {
         .secret
         .expose()
         .to_string()
-}
-
-fn begin_and_outcome(entries: &[Entry], verb: &str) -> (Option<u32>, Status, Option<String>) {
-    let begin = entries
-        .iter()
-        .find(|entry| matches!(&entry.body, Body::Begin(call) if call.verb == verb))
-        .unwrap_or_else(|| panic!("no {verb} begin in {entries:?}"));
-    let Body::Begin(call) = &begin.body else {
-        unreachable!()
-    };
-    let outcome = entries
-        .iter()
-        .find_map(|entry| match &entry.body {
-            Body::Outcome {
-                begin_seq,
-                status,
-                detail,
-            } if *begin_seq == begin.seq => Some((*status, detail.clone())),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no outcome for #{}", begin.seq));
-    (call.peer_pid, outcome.0, outcome.1)
 }
 
 /// AC-2a: no Broker running, four Clients ping at the same instant. All
@@ -309,7 +171,7 @@ fn ac_4_a_verb_call_over_the_transport_is_dispatched_and_logged_with_the_peer_pi
     let token = mint_readonly(&home);
     let broker = in_process(
         &home,
-        Some(TokenKey::from_bytes(KEY)),
+        Some(MasterKey::from_bytes(KEY)),
         Identity::current().unwrap(),
     );
 
@@ -325,6 +187,8 @@ fn ac_4_a_verb_call_over_the_transport_is_dispatched_and_logged_with_the_peer_pi
         panic!("expected ok, got {response:?}")
     };
     assert_eq!(reply["reads_remaining"], 500);
+    // An Unlocked Broker doesn't idle out; locking lets it.
+    client.request(&Request::Lock {}).unwrap();
     drop(client);
     assert!(matches!(broker.join().unwrap(), Exit::Idle(_)));
 
