@@ -19,7 +19,7 @@ use kiskadee::broker::protocol::{
 use kiskadee_core::ledger::Status;
 use kiskadee_core::vault::{Argon2Params, MasterKey, MethodKind, Vault};
 
-use common::{Home, calls, connect};
+use common::{Home, Logged, calls, completed_calls, connect};
 
 const PASSPHRASE: &str = "correct horse battery";
 
@@ -95,16 +95,17 @@ fn approve(answer: Option<String>) -> Request {
     })
 }
 
-/// The `verb` rows, waiting up to 5 s for `n` of them: a refusal for an
-/// abandoned challenge is written after the connection closes.
-fn wait_for_calls(home: &Home, verb: &str, n: usize) -> Vec<(Option<u32>, Status, Option<String>)> {
+/// The `verb` rows, waiting up to 5 s for `n` complete ones: a refusal for
+/// an abandoned challenge is written after the connection closes, begin
+/// first, then outcome.
+fn wait_for_calls(home: &Home, verb: &str, n: usize) -> Vec<Logged> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let found = calls(&home.entries(), verb);
-        if found.len() >= n || Instant::now() > deadline {
-            return found;
+        match completed_calls(&home.entries(), verb) {
+            Ok(found) if found.len() >= n => return found,
+            _ if Instant::now() > deadline => return calls(&home.entries(), verb),
+            _ => thread::sleep(Duration::from_millis(20)),
         }
-        thread::sleep(Duration::from_millis(20));
     }
 }
 
