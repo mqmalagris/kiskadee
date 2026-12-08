@@ -188,12 +188,20 @@ impl Client {
 
     /// Sends `request` and waits up to [`REPLY_TIMEOUT`] for the response.
     pub fn request(&mut self, request: &Request) -> Result<Response, Error> {
-        self.conn.write_frame(&protocol::encode(request))?;
-        let frame = self
-            .conn
-            .read_frame(Some(REPLY_TIMEOUT))?
-            .ok_or(Error::NoReply)?;
-        serde_json::from_slice(&frame).map_err(|e| Error::BadReply(e.to_string()))
+        self.request_frame(&protocol::encode(request))
+    }
+
+    /// Sends one frame as given, for a request the typed [`Request`] can't
+    /// express (a test of how the Broker refuses a malformed one).
+    pub fn request_frame(&mut self, frame: &[u8]) -> Result<Response, Error> {
+        self.conn.write_frame(frame)?;
+        // A reply can carry a minted token's secret: wipe the raw bytes.
+        let reply = zeroize::Zeroizing::new(
+            self.conn
+                .read_frame(Some(REPLY_TIMEOUT))?
+                .ok_or(Error::NoReply)?,
+        );
+        serde_json::from_slice(&reply).map_err(|e| Error::BadReply(e.to_string()))
     }
 
     pub fn ping(&mut self) -> Result<Pong, Error> {

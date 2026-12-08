@@ -118,7 +118,7 @@ fn open(
 
 /// `Err` with the answer to give when the unidentified callers' bucket is
 /// full; the first refusal of each window is logged as `verb`.
-fn rate_limited(
+pub(super) fn rate_limited(
     verdict: Result<Verdict, kiskadee_core::dispatch::Error>,
     verb: &str,
     peer: Peer,

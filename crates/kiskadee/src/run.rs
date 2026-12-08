@@ -21,6 +21,20 @@ pub struct BrokerArgs {
     idle_timeout: u64,
 }
 
+/// How long a Presence challenge waits. Debug builds (the test suite) can
+/// shorten it with `KISKADEE_TEST_CHALLENGE_TTL_MS`; release builds don't
+/// read it.
+fn challenge_ttl() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("KISKADEE_TEST_CHALLENGE_TTL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    broker::presence::DEFAULT_CHALLENGE_TTL
+}
+
 /// Runs the Broker in the foreground. It starts Locked, until `kiskadee
 /// unlock` hands it the vault's key.
 pub fn broker(args: BrokerArgs) -> Result<ExitCode> {
@@ -31,9 +45,11 @@ pub fn broker(args: BrokerArgs) -> Result<ExitCode> {
         ledger: paths::ledger_db().ok_or(NO_DATA_DIR)?,
         tokens: paths::tokens_db().ok_or(NO_DATA_DIR)?,
         vault: paths::vault_json().ok_or(NO_DATA_DIR)?,
+        profiles: paths::profiles_toml().ok_or(NO_DATA_DIR)?,
         secrets: SecretStore::open(&data_dir)?,
         unlocked: None,
         idle_timeout: Duration::from_secs(args.idle_timeout),
+        challenge_ttl: challenge_ttl(),
         expected_peer: Identity::current()?,
     };
     match broker::serve(config)? {

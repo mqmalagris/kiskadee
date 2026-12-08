@@ -44,9 +44,11 @@ fn in_process(
         ledger: home.path().join("ledger.db"),
         tokens: home.path().join("tokens.db"),
         vault: home.path().join("vault.json"),
+        profiles: home.path().join("profiles.toml"),
         secrets: SecretStore::files(home.path()),
         unlocked: key,
         idle_timeout: Duration::from_millis(500),
+        challenge_ttl: Duration::from_secs(60),
         expected_peer,
     };
     let bound = Broker::bind(config).unwrap().expect("no other Broker");
