@@ -51,6 +51,7 @@ const SALT_LEN: usize = 16;
 const VERIFY_LABEL: &[u8] = b"kiskadee/vault/verify";
 const TOKEN_KEY_LABEL: &[u8] = b"kiskadee/vault/token-key";
 const CREDENTIAL_KEY_LABEL: &[u8] = b"kiskadee/vault/credential-key";
+const PRESENCE_KEY_LABEL: &[u8] = b"kiskadee/vault/presence-key";
 const WRAP_AAD: &str = "kiskadee/vault/v1/wrap/";
 const SECRET_AAD: &str = "kiskadee/vault/v1/secret/";
 
@@ -159,6 +160,55 @@ impl MasterKey {
     /// The key that seals Account secrets.
     pub fn credential_key(&self) -> CredentialKey {
         CredentialKey(self.derive(CREDENTIAL_KEY_LABEL))
+    }
+
+    /// The key a Presence challenge is answered with (intent 0006).
+    pub fn presence_key(&self) -> PresenceKey {
+        PresenceKey(self.derive(PRESENCE_KEY_LABEL))
+    }
+}
+
+/// Bytes in a Presence challenge's nonce.
+pub const PRESENCE_NONCE_LEN: usize = 32;
+
+/// A fresh nonce for one Presence challenge.
+pub fn presence_nonce() -> Result<[u8; PRESENCE_NONCE_LEN]> {
+    random()
+}
+
+/// Answers and checks Presence challenges. Only someone who just unwrapped
+/// the Master key can answer one: the Broker sends a nonce and the Action
+/// text, the CLI answers with this key's HMAC over both.
+pub struct PresenceKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl PresenceKey {
+    fn mac(&self, nonce: &[u8], action: &str) -> Hmac<Sha256> {
+        use sha2::Digest;
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("HMAC takes any key length");
+        // Fixed-length parts, so no two (nonce, action) pairs collide.
+        mac.update(&Sha256::digest(nonce));
+        mac.update(&Sha256::digest(action.as_bytes()));
+        mac
+    }
+
+    /// The answer, as hex, to the challenge `nonce_hex` for `action`;
+    /// `None` if `nonce_hex` isn't a nonce.
+    pub fn answer(&self, nonce_hex: &str, action: &str) -> Option<String> {
+        let nonce = unhex(nonce_hex).filter(|n| n.len() == PRESENCE_NONCE_LEN)?;
+        Some(hex(&self.mac(&nonce, action).finalize().into_bytes()))
+    }
+
+    /// Whether `answer_hex` answers `nonce` for `action`. Constant time.
+    pub fn verify(&self, nonce: &[u8], action: &str, answer_hex: &str) -> bool {
+        unhex(answer_hex)
+            .is_some_and(|answer| self.mac(nonce, action).verify_slice(&answer).is_ok())
+    }
+}
+
+impl fmt::Debug for PresenceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresenceKey(<redacted>)")
     }
 }
 
@@ -474,7 +524,8 @@ fn secret_aad(account: &str) -> Vec<u8> {
     format!("{SECRET_AAD}{account}").into_bytes()
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Lowercase hex: how keys, nonces and answers travel as text.
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

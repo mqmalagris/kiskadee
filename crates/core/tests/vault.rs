@@ -1,7 +1,9 @@
 //! The vault's keys: Wrapped copies of the Master key, the verifier, and
 //! the keys derived from it. Design: `docs/intent/0005-credential-unlock.md`.
 
-use kiskadee_core::vault::{Argon2Params, Error, MasterKey, MethodKind, Vault, WrapKey};
+use kiskadee_core::vault::{
+    Argon2Params, Error, MasterKey, MethodKind, Vault, WrapKey, hex, presence_nonce,
+};
 
 const PASSPHRASE: &str = "correct horse battery";
 
@@ -244,4 +246,52 @@ fn a_new_passphrase_needs_twelve_characters() {
         check_new_passphrase("ééééééééééé"),
         Err(Error::TooShort)
     ));
+}
+
+// Presence challenge answers (intent 0006).
+
+const ACTION: &str = "mint a token for profile `readonly`";
+
+/// A Master key, a fresh nonce, and its answer for `ACTION`.
+fn answered() -> (MasterKey, [u8; 32], String) {
+    let master = MasterKey::generate().unwrap();
+    let nonce = presence_nonce().unwrap();
+    let answer = master.presence_key().answer(&hex(&nonce), ACTION).unwrap();
+    (master, nonce, answer)
+}
+
+#[test]
+fn a_presence_answer_verifies_for_its_own_challenge() {
+    let (master, nonce, answer) = answered();
+    assert!(master.presence_key().verify(&nonce, ACTION, &answer));
+}
+
+#[test]
+fn a_presence_answer_fails_for_another_nonce() {
+    let (master, _, answer) = answered();
+    let other = presence_nonce().unwrap();
+    assert!(!master.presence_key().verify(&other, ACTION, &answer));
+}
+
+#[test]
+fn a_presence_answer_fails_for_another_action() {
+    let (master, nonce, answer) = answered();
+    let widened = "mint a token for profile `triage`";
+    assert!(!master.presence_key().verify(&nonce, widened, &answer));
+}
+
+#[test]
+fn a_presence_answer_fails_under_another_vaults_key() {
+    let (_, nonce, answer) = answered();
+    let stranger = MasterKey::generate().unwrap().presence_key();
+    assert!(!stranger.verify(&nonce, ACTION, &answer));
+}
+
+#[test]
+fn a_malformed_presence_answer_or_nonce_is_refused() {
+    let (master, nonce, _) = answered();
+    let key = master.presence_key();
+    assert!(!key.verify(&nonce, ACTION, "not hex"));
+    assert!(!key.verify(&nonce, ACTION, ""));
+    assert_eq!(key.answer("abcd", ACTION), None);
 }

@@ -22,6 +22,11 @@ pub fn tokens_db() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("tokens.db"))
 }
 
+/// The Profiles tokens are minted from; missing means the built-in ones.
+pub fn profiles_toml() -> Option<PathBuf> {
+    data_dir().map(|dir| dir.join("profiles.toml"))
+}
+
 /// Where an auto-started Broker writes its output.
 pub fn broker_log() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("broker.log"))

@@ -32,7 +32,10 @@ use sha2::{Digest, Sha256};
 use crate::db::{self, FileKind, SetupError};
 use crate::ledger::{self, Status};
 
-pub use admin::{MintRequest, Minted, Revoked, Secret, TokenInfo};
+pub use admin::{
+    ALREADY_REVOKED, Caller, MINT_VERB, MintRequest, Minted, REVOKE_VERB, Resolved, Revoked,
+    Secret, TokenInfo,
+};
 pub use admit::{Admission, Denial, Grant, Request};
 pub use budget::Charge;
 pub use seal::TokenKey;
@@ -106,7 +109,7 @@ pub enum Error {
 
 impl Error {
     /// How a failed admin Verb is recorded in the Ledger.
-    fn outcome(&self) -> (Status, &'static str) {
+    pub fn outcome(&self) -> (Status, &'static str) {
         match self {
             Error::UnknownProfile(_) => (Status::Denied, "profile.unknown"),
             Error::ExceedsProfile { .. } => (Status::Denied, "profile.exceeded"),
