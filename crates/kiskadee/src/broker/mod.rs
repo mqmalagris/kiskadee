@@ -9,6 +9,7 @@
 //! exits once no connection has been open for the idle timeout.
 
 pub mod client;
+pub mod presence;
 pub mod protocol;
 mod spawn;
 pub mod vault;
@@ -27,9 +28,9 @@ use kiskadee_core::dispatch::{
 };
 use kiskadee_core::ledger::{self, Ledger};
 use kiskadee_core::tokens::{self, TokenStore};
-use kiskadee_core::vault::{CredentialKey, MasterKey};
+use kiskadee_core::vault::{CredentialKey, MasterKey, PresenceKey};
 use kiskadee_core::verb::Verb;
-use kiskadee_platform::ipc::frame::Conn;
+use kiskadee_platform::ipc::frame::{Conn, FrameError};
 use kiskadee_platform::ipc::peer::{self, Identity, Peer};
 use kiskadee_platform::ipc::prelude::*;
 use kiskadee_platform::ipc::{Endpoint, Listener, Stream};
@@ -55,6 +56,8 @@ pub struct Config {
     pub tokens: PathBuf,
     /// `vault.json`, read at each unlock.
     pub vault: PathBuf,
+    /// `profiles.toml`, read at each mint; missing means the built-in ones.
+    pub profiles: PathBuf,
     /// Where Account secrets live; a reset wipes them.
     pub secrets: SecretStore,
     /// `None` for a Broker that starts Locked and waits for `kiskadee
@@ -63,6 +66,8 @@ pub struct Config {
     /// Exit after this long with no connection open, while Locked. An
     /// Unlocked Broker stays up until `kiskadee lock`.
     pub idle_timeout: Duration,
+    /// How long a Presence challenge waits for its answer.
+    pub challenge_ttl: Duration,
     /// Who may connect: this user, unless a test needs a stranger.
     pub expected_peer: Identity,
 }
@@ -190,11 +195,13 @@ fn bind_locked(config: Config, lock: FileLock) -> Result<Broker, Error> {
             idle_since: Instant::now(),
         }),
         expected_peer: config.expected_peer,
+        challenge_ttl: config.challenge_ttl,
         refused_peers: AtomicU64::new(0),
         over_limit: AtomicU64::new(0),
         files: Files {
             tokens: config.tokens,
             vault: config.vault,
+            profiles: config.profiles,
             secrets: config.secrets,
         },
     });
@@ -215,10 +222,13 @@ fn bind_locked(config: Config, lock: FileLock) -> Result<Broker, Error> {
 
 enum Engine {
     Open {
-        dispatcher: Dispatcher<NoAccounts>,
+        /// Boxed: by far the largest variant.
+        dispatcher: Box<Dispatcher<NoAccounts>>,
         /// Opens Account secrets once sync exists (Phase 3).
         #[allow(dead_code, reason = "read by the sync engine, Phase 3")]
         credentials: CredentialKey,
+        /// Checks Presence challenge answers for admin Verbs.
+        presence: PresenceKey,
     },
     Locked(Locked),
 }
@@ -235,14 +245,15 @@ impl Engine {
     /// `master`'s key.
     fn unlocked(store: TokenStore, master: &MasterKey, ledger: Ledger) -> Engine {
         Engine::Open {
-            dispatcher: Dispatcher::new(store, ledger, NoAccounts),
+            dispatcher: Box::new(Dispatcher::new(store, ledger, NoAccounts)),
             credentials: master.credential_key(),
+            presence: master.presence_key(),
         }
     }
 
     fn into_ledger(self) -> Ledger {
         match self {
-            Engine::Open { dispatcher, .. } => dispatcher.into_ledger(),
+            Engine::Open { dispatcher, .. } => (*dispatcher).into_ledger(),
             Engine::Locked(locked) => locked.into_ledger(),
         }
     }
@@ -273,6 +284,7 @@ struct Open {
 struct Files {
     tokens: PathBuf,
     vault: PathBuf,
+    profiles: PathBuf,
     secrets: SecretStore,
 }
 
@@ -283,6 +295,7 @@ struct Shared {
     locked: AtomicBool,
     open: Mutex<Open>,
     expected_peer: Identity,
+    challenge_ttl: Duration,
     refused_peers: AtomicU64,
     over_limit: AtomicU64,
     files: Files,
@@ -351,28 +364,73 @@ fn serve_connection(shared: &Shared, stream: Stream) {
             return;
         }
     };
+    // This connection's Presence challenge, if one is open. Whatever ends
+    // the connection ends it too, logged.
+    let mut open: Option<presence::Open> = None;
     loop {
-        let frame = match conn.read_frame(None) {
+        let wait = open
+            .as_ref()
+            .and_then(presence::Open::deadline)
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let frame = match conn.read_frame(wait) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return,
+            Err(FrameError::Timeout) if wait.is_some() => {
+                presence::abandon(shared, peer, open.take());
+                open = Some(presence::Open::TimedOut);
+                continue;
+            }
+            Ok(None) => return presence::abandon(shared, peer, open),
             Err(e) => {
                 eprintln!("kiskadee broker: closing a connection: {e}");
-                return;
+                return presence::abandon(shared, peer, open);
             }
         };
-        let response = match protocol::parse(&frame) {
-            Parsed::Request(request) => answer(shared, peer, request),
-            Parsed::Refuse(problem) => Response::denied(problem),
+        let request = match protocol::parse(&frame) {
+            Parsed::Request(request) => request,
+            Parsed::Refuse(problem) => {
+                // A refused frame ends an open challenge like any other.
+                presence::abandon(shared, peer, open.take());
+                if write(&mut conn, &Response::denied(problem)).is_err() {
+                    return;
+                }
+                continue;
+            }
             Parsed::Garbage => {
                 eprintln!("kiskadee broker: closing a connection: frame is not a JSON object");
-                return;
+                return presence::abandon(shared, peer, open);
             }
         };
-        if let Err(e) = conn.write_frame(&response.to_bytes()) {
-            eprintln!("kiskadee broker: closing a connection: {e}");
-            return;
+        let response = if let Request::Approve(approve) = &request {
+            presence::approve(shared, peer, open.take(), approve)
+        } else {
+            // Anything else ends an open challenge unanswered.
+            presence::abandon(shared, peer, open.take());
+            match presence::Action::from_request(&request) {
+                Some(action) => {
+                    let (response, challenge) = presence::challenge(shared, peer, action);
+                    open = challenge;
+                    response
+                }
+                None if request.is_admin() => {
+                    // Classified admin but given no Action: refuse, never
+                    // run it ungated.
+                    eprintln!("kiskadee broker: admin request with no presence check: {request:?}");
+                    internal()
+                }
+                None => answer(shared, peer, request),
+            }
+        };
+        if write(&mut conn, &response).is_err() {
+            return presence::abandon(shared, peer, open);
         }
     }
+}
+
+/// Sends `response`; on failure the connection is done.
+fn write(conn: &mut Conn, response: &Response) -> Result<(), ()> {
+    conn.write_frame(&response.to_bytes()).map_err(|e| {
+        eprintln!("kiskadee broker: closing a connection: {e}");
+    })
 }
 
 fn answer(shared: &Shared, peer: Peer, request: Request) -> Response {
@@ -390,6 +448,9 @@ fn answer(shared: &Shared, peer: Peer, request: Request) -> Response {
         Request::Unlock(unlock) => return vault::unlock(shared, peer, &unlock),
         Request::Lock {} => return vault::lock(shared, peer),
         Request::Reset {} => return vault::reset(shared, peer),
+        Request::Tokens {} => return presence::tokens(shared, peer),
+        // Routed by `serve_connection`, which holds the challenge state.
+        Request::Mint(_) | Request::Revoke(_) | Request::Approve(_) => return internal(),
     };
     let Ok(verb) = call.verb.parse::<Verb>() else {
         return Response::denied(Problem::new(

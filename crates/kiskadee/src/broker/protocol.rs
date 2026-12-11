@@ -30,6 +30,13 @@ pub const VAULT_BAD_KEY: &str = "vault.bad_key";
 pub const VAULT_MISSING: &str = "vault.missing";
 pub const VAULT_UNREADABLE: &str = "vault.unreadable";
 
+/// Presence refusals (intent 0006).
+pub const PRESENCE_DENIED: &str = "presence.denied";
+pub const PRESENCE_TIMEOUT: &str = "presence.timeout";
+
+/// The Broker's refusal while it holds no keys.
+pub const BROKER_LOCKED: &str = "broker.locked";
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
@@ -39,6 +46,104 @@ pub enum Request {
     Unlock(Unlock),
     Lock {},
     Reset {},
+    /// Mint a token: answered with a Presence challenge, applied on approve.
+    Mint(Mint),
+    /// Revoke a token: answered with a Presence challenge.
+    Revoke(Revoke),
+    /// The answer to this connection's open Presence challenge.
+    Approve(Approve),
+    /// Every token's metadata, no secrets.
+    Tokens {},
+}
+
+impl Request {
+    /// Whether this is an admin Verb, which takes effect only after
+    /// presence (intent 0006). No wildcard: a new request type doesn't
+    /// compile until it's classified here (AC-14).
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Request::Mint(_) | Request::Revoke(_) => true,
+            // `lock` and `reset` over the pipe are a pinned `won't` (plan
+            // Edge Cases): no more than killing the Broker or deleting the
+            // vault. `approve` is the presence step itself.
+            Request::Ping {}
+            | Request::Call(_)
+            | Request::Unlock(_)
+            | Request::Lock {}
+            | Request::Reset {}
+            | Request::Approve(_)
+            | Request::Tokens {} => false,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mint {
+    /// The Profile to mint from; the token gets its whole ceiling.
+    pub profile: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revoke {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approve {
+    /// How the Client unwrapped the Master key: recorded in the Ledger.
+    pub method: String,
+    /// HMAC of the challenge under the PresenceKey; none when the Client's
+    /// own unwrap failed, so the refusal is still logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// What the human must approve, sent instead of acting.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Challenge {
+    pub nonce: String,
+    /// The Broker's own description of the action, effective scope included.
+    pub action: String,
+}
+
+/// An approved mint. The secret is shown here once and nowhere else.
+#[derive(Deserialize, Serialize)]
+pub struct MintedToken {
+    pub id: String,
+    pub secret: Zeroizing<String>,
+    pub expires_ms: i64,
+}
+
+impl std::fmt::Debug for MintedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedToken")
+            .field("id", &self.id)
+            .field("secret", &"<redacted>")
+            .field("expires_ms", &self.expires_ms)
+            .finish()
+    }
+}
+
+/// An approved revoke.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RevokedToken {
+    pub id: String,
+}
+
+/// One token in a `tokens` answer.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TokenRow {
+    pub id: String,
+    pub profile: String,
+    /// `None` when the row failed its integrity check.
+    pub scope: Option<kiskadee_core::profiles::Scope>,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    pub revoked_ms: Option<i64>,
+    pub reads_used: u64,
 }
 
 /// Hands the Broker the Master key the user just unwrapped in a terminal.
@@ -264,6 +369,54 @@ mod tests {
         let printed = format!("{request:?}");
         assert!(!printed.contains(&"ab".repeat(32)), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// AC-14, first half: every request type is classified. `is_admin` has
+    /// no wildcard, so a new type doesn't compile until it's classified;
+    /// `tests/presence.rs` sends every admin type without presence.
+    #[test]
+    fn ac_14_every_request_type_is_classified_admin_or_not() {
+        let all = [
+            (Request::Ping {}, false),
+            (Request::Call(Call::default()), false),
+            (
+                Request::Unlock(Unlock {
+                    method: "passphrase".into(),
+                    key: None,
+                }),
+                false,
+            ),
+            (Request::Lock {}, false),
+            (Request::Reset {}, false),
+            (
+                Request::Mint(Mint {
+                    profile: "readonly".into(),
+                }),
+                true,
+            ),
+            (Request::Revoke(Revoke { id: "ab".into() }), true),
+            (
+                Request::Approve(Approve {
+                    method: "passphrase".into(),
+                    answer: None,
+                }),
+                false,
+            ),
+            (Request::Tokens {}, false),
+        ];
+        for (request, admin) in all {
+            assert_eq!(request.is_admin(), admin, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn a_debug_print_of_a_minted_token_never_shows_the_secret() {
+        let minted = MintedToken {
+            id: "ab12".into(),
+            secret: Zeroizing::new("ksk_secret".into()),
+            expires_ms: 0,
+        };
+        assert!(!format!("{minted:?}").contains("ksk_secret"));
     }
 
     #[test]
