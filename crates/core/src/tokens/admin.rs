@@ -15,9 +15,15 @@ use crate::profiles::{Profile, Profiles, Scope, Selector};
 use crate::verb::Verb;
 
 const ID_BYTES: usize = 6;
-const MINT_VERB: &str = "token.mint";
-const REVOKE_VERB: &str = "token.revoke";
-const ALREADY_REVOKED: &str = "token.already-revoked";
+
+/// The admin Verbs' names, as the Ledger and the wire use them.
+pub const MINT_VERB: &str = "token.mint";
+pub const REVOKE_VERB: &str = "token.revoke";
+/// A revoke of a token that was already revoked.
+pub const ALREADY_REVOKED: &str = "token.already-revoked";
+
+/// The outcome detail of an approved admin Verb: `presence=<method>`.
+const APPROVAL_PREFIX: &str = "presence=";
 
 /// A token as handed to the human once, at mint. Never stored.
 pub struct Secret(String);
@@ -90,11 +96,51 @@ pub enum Revoked {
 }
 
 /// A mint request checked against its Profile: exactly what will be granted.
-#[derive(Serialize)]
-struct Resolved {
-    profile: String,
-    scope: Scope,
-    ttl_ms: i64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resolved {
+    pub profile: String,
+    pub scope: Scope,
+    pub ttl_ms: i64,
+}
+
+impl Resolved {
+    /// What a mint of `request` would grant, without minting: the scope a
+    /// presence prompt shows. The same check [`TokenStore::mint`] runs.
+    pub fn of(profiles: &Profiles, request: &MintRequest) -> Result<Resolved> {
+        resolve(profiles, request)
+    }
+}
+
+/// Who asked for an admin Verb, as the Ledger records it.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub actor: Actor,
+    /// The OS-reported pid of a Client over the transport.
+    pub peer_pid: Option<u32>,
+    /// How the human approved it (`presence=passphrase`), written as the
+    /// outcome's detail on success.
+    pub approval: Option<String>,
+}
+
+impl Caller {
+    /// An in-process caller with no approval to record.
+    pub fn local(actor: Actor) -> Self {
+        Caller {
+            actor,
+            peer_pid: None,
+            approval: None,
+        }
+    }
+
+    /// A caller over the transport whose request the human approved by
+    /// unlocking the vault with `method` (`hello` or `passphrase`).
+    pub fn approved(actor: Actor, peer_pid: Option<u32>, method: &str) -> Self {
+        Caller {
+            actor,
+            peer_pid,
+            approval: Some(format!("{APPROVAL_PREFIX}{method}")),
+        }
+    }
 }
 
 impl TokenStore {
@@ -109,6 +155,17 @@ impl TokenStore {
         profiles: &Profiles,
         request: &MintRequest,
     ) -> Result<Minted> {
+        self.mint_for(ledger, &Caller::local(by), profiles, request)
+    }
+
+    /// [`TokenStore::mint`] for a caller over the transport.
+    pub fn mint_for(
+        &mut self,
+        ledger: &mut Ledger,
+        caller: &Caller,
+        profiles: &Profiles,
+        request: &MintRequest,
+    ) -> Result<Minted> {
         let id = encoding::hex(&random::<ID_BYTES>()?);
         let resolved = resolve(profiles, request);
         let args = match &resolved {
@@ -117,18 +174,16 @@ impl TokenStore {
         }
         .map_err(|e| Error::Corrupt(e.to_string()))?;
         let seq = ledger.begin(Call {
-            actor: by,
+            actor: caller.actor.clone(),
             account: None,
             verb: MINT_VERB.into(),
             target: Some(id.clone()),
             args_digest: ledger::digest(&args),
-            // Admin Verbs run in the Broker's process until they arrive over the
-            // transport with user presence (Phase 2).
-            peer_pid: None,
+            peer_pid: caller.peer_pid,
         })?;
         match resolved.and_then(|resolved| self.insert(id, resolved)) {
             Ok(minted) => {
-                if let Err(e) = ledger.outcome(seq, Status::Ok, None) {
+                if let Err(e) = ledger.outcome(seq, Status::Ok, caller.approval.as_deref()) {
                     // Nobody will get the secret, so don't leave it live.
                     let _ = self.revoke_row(&minted.id);
                     return Err(e.into());
@@ -193,17 +248,27 @@ impl TokenStore {
     /// call fails even though the revocation stands; revoking again is
     /// safe and reports [`Revoked::Already`].
     pub fn revoke(&mut self, ledger: &mut Ledger, by: Actor, id: &str) -> Result<Revoked> {
+        self.revoke_for(ledger, &Caller::local(by), id)
+    }
+
+    /// [`TokenStore::revoke`] for a caller over the transport.
+    pub fn revoke_for(
+        &mut self,
+        ledger: &mut Ledger,
+        caller: &Caller,
+        id: &str,
+    ) -> Result<Revoked> {
         let seq = ledger.begin(Call {
-            actor: by,
+            actor: caller.actor.clone(),
             account: None,
             verb: REVOKE_VERB.into(),
             target: Some(id.to_string()),
             args_digest: ledger::digest(id.as_bytes()),
-            peer_pid: None,
+            peer_pid: caller.peer_pid,
         })?;
         let result = self.revoke_row(id);
         let (status, detail) = match &result {
-            Ok(Revoked::Now) => (Status::Ok, None),
+            Ok(Revoked::Now) => (Status::Ok, caller.approval.as_deref()),
             Ok(Revoked::Already) => (Status::Ok, Some(ALREADY_REVOKED)),
             Err(e) => {
                 let (status, code) = e.outcome();
@@ -254,22 +319,40 @@ impl TokenStore {
         let rows = stmt.query_map([], Row::read)?;
         let mut tokens = Vec::new();
         for row in rows {
-            let row = row?;
-            let scope = row
-                .intact(&self.key)
-                .then(|| serde_json::from_str(&row.scope).ok())
-                .flatten();
-            tokens.push(TokenInfo {
-                id: row.id,
-                profile: row.profile,
-                scope,
-                created_ms: row.created_ms,
-                expires_ms: row.expires_ms,
-                revoked_ms: row.revoked_ms,
-                reads_used: u64::try_from(row.reads_used).unwrap_or(0),
-            });
+            tokens.push(self.info(row?));
         }
         Ok(tokens)
+    }
+
+    /// Token `id`, or `None` if there is no such token. Like
+    /// [`TokenStore::list`], a row failing its integrity check has
+    /// `scope: None`.
+    pub fn get(&self, id: &str) -> Result<Option<TokenInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                &format!("SELECT {ROW_COLUMNS} FROM tokens WHERE id = ?1"),
+                [id],
+                Row::read,
+            )
+            .optional()?;
+        Ok(row.map(|row| self.info(row)))
+    }
+
+    fn info(&self, row: Row) -> TokenInfo {
+        let scope = row
+            .intact(&self.key)
+            .then(|| serde_json::from_str(&row.scope).ok())
+            .flatten();
+        TokenInfo {
+            id: row.id,
+            profile: row.profile,
+            scope,
+            created_ms: row.created_ms,
+            expires_ms: row.expires_ms,
+            revoked_ms: row.revoked_ms,
+            reads_used: u64::try_from(row.reads_used).unwrap_or(0),
+        }
     }
 }
 
