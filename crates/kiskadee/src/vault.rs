@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::run::NO_DATA_DIR;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const NEEDS_TERMINAL: &str = "needs a terminal; run it yourself, not from an agent";
 
@@ -64,7 +64,7 @@ fn test_passphrase() -> Option<Zeroizing<String>> {
 }
 
 /// Refuses without a terminal, unless the test suite drives the command.
-fn need_terminal(command: &str) -> Option<ExitCode> {
+pub(crate) fn need_terminal(command: &str) -> Option<ExitCode> {
     if test_passphrase().is_none() && !io::stdin().is_terminal() {
         eprintln!("kiskadee: {command} {NEEDS_TERMINAL}");
         return Some(ExitCode::FAILURE);
@@ -72,15 +72,15 @@ fn need_terminal(command: &str) -> Option<ExitCode> {
     None
 }
 
-struct Home {
+pub(crate) struct Home {
     dir: PathBuf,
-    vault: PathBuf,
+    pub(crate) vault: PathBuf,
     endpoint: Endpoint,
     log: PathBuf,
 }
 
 impl Home {
-    fn resolve() -> Result<Home> {
+    pub(crate) fn resolve() -> Result<Home> {
         let dir = paths::data_dir().ok_or(NO_DATA_DIR)?;
         fs::create_dir_all(&dir)?;
         Ok(Home {
@@ -91,7 +91,7 @@ impl Home {
         })
     }
 
-    fn connect_or_start(&self) -> Result<Client> {
+    pub(crate) fn connect_or_start(&self) -> Result<Client> {
         let log = self.log.clone();
         Ok(Client::connect_or_start(
             &self.endpoint,
@@ -186,14 +186,14 @@ pub fn unlock(args: UnlockArgs) -> Result<ExitCode> {
 }
 
 /// Why the Master key couldn't be unwrapped.
-enum Refusal {
+pub(crate) enum Refusal {
     WrongPassphrase,
     Other(String),
 }
 
 impl Refusal {
     /// Tells the user, and gives the exit code.
-    fn report(self) -> ExitCode {
+    pub(crate) fn report(self) -> ExitCode {
         match self {
             Refusal::WrongPassphrase => eprintln!("kiskadee: wrong passphrase"),
             Refusal::Other(why) => eprintln!("kiskadee: {why}"),
@@ -202,7 +202,7 @@ impl Refusal {
     }
 }
 
-type Opened = (MasterKey, &'static str);
+pub(crate) type Opened = (MasterKey, &'static str);
 
 /// The Master key from `vault`, by Hello where it's set up (unless the
 /// user asked for the passphrase), else by passphrase.
@@ -210,7 +210,10 @@ type Opened = (MasterKey, &'static str);
     not(windows),
     allow(unused_variables, reason = "Hello is Windows only")
 )]
-fn unwrap(vault: &Vault, want_passphrase: bool) -> Result<std::result::Result<Opened, Refusal>> {
+pub(crate) fn unwrap(
+    vault: &Vault,
+    want_passphrase: bool,
+) -> Result<std::result::Result<Opened, Refusal>> {
     let test = test_passphrase();
     #[cfg(windows)]
     if !want_passphrase

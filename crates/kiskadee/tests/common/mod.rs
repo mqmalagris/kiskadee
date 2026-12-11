@@ -205,8 +205,18 @@ pub fn begin_and_outcome(entries: &[Entry], verb: &str) -> (Option<u32>, Status,
         .unwrap_or_else(|| panic!("no {verb} begin in {entries:?}"))
 }
 
-/// Every `verb` call in `entries`, in order: pid, status, detail.
-pub fn calls(entries: &[Entry], verb: &str) -> Vec<(Option<u32>, Status, Option<String>)> {
+/// One logged call: the caller's pid, the status and the detail.
+pub type Logged = (Option<u32>, Status, Option<String>);
+
+/// Every `verb` call in `entries`, in order.
+pub fn calls(entries: &[Entry], verb: &str) -> Vec<Logged> {
+    completed_calls(entries, verb).unwrap_or_else(|seq| panic!("no outcome for #{seq}"))
+}
+
+/// Every `verb` call in `entries`, or `Err(seq)` of the first one whose
+/// outcome isn't written yet: a Broker writes the begin and the outcome
+/// separately, so a reader polling it can land in between.
+pub fn completed_calls(entries: &[Entry], verb: &str) -> Result<Vec<Logged>, i64> {
     entries
         .iter()
         .filter_map(|begin| match &begin.body {
@@ -214,18 +224,17 @@ pub fn calls(entries: &[Entry], verb: &str) -> Vec<(Option<u32>, Status, Option<
             _ => None,
         })
         .map(|(seq, pid)| {
-            let outcome = entries
+            entries
                 .iter()
                 .find_map(|entry| match &entry.body {
                     Body::Outcome {
                         begin_seq,
                         status,
                         detail,
-                    } if *begin_seq == seq => Some((*status, detail.clone())),
+                    } if *begin_seq == seq => Some((pid, *status, detail.clone())),
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("no outcome for #{seq}"));
-            (pid, outcome.0, outcome.1)
+                .ok_or(seq)
         })
         .collect()
 }

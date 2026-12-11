@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 mod ledger;
 mod run;
+mod token;
 mod vault;
 
 /// Terminal email for you and your AI agents.
@@ -30,6 +31,9 @@ enum Command {
     /// Manage the vault that encrypts your mail credentials.
     #[command(subcommand)]
     Vault(vault::VaultCommand),
+    /// Mint, revoke and list the Capability tokens agents use.
+    #[command(subcommand)]
+    Token(token::TokenCommand),
 }
 
 fn main() -> ExitCode {
@@ -41,6 +45,7 @@ fn main() -> ExitCode {
         Some(Command::Unlock(args)) => vault::unlock(args),
         Some(Command::Lock) => vault::lock(),
         Some(Command::Vault(command)) => vault::vault(command),
+        Some(Command::Token(command)) => token::token(command),
         None => Ok(ExitCode::SUCCESS),
     };
     result.unwrap_or_else(|error| {
